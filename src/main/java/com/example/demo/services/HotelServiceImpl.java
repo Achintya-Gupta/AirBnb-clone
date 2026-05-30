@@ -1,0 +1,175 @@
+package com.example.demo.services;
+
+import com.example.demo.dto.*;
+import com.example.demo.entity.Hotel;
+import com.example.demo.entity.Room;
+import com.example.demo.entity.User;
+import com.example.demo.exceptions.ResourceNotFoundException;
+import com.example.demo.exceptions.UnAuthorisedException;
+import com.example.demo.repositories.HotelRepository;
+import com.example.demo.repositories.InventoryRepository;
+import com.example.demo.repositories.RoomRepository;
+import jakarta.transaction.Transactional;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.modelmapper.ModelMapper;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Service;
+
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.stream.Collectors;
+
+import static com.example.demo.util.AppUtils.getCurrentUser;
+
+@Service
+    @Slf4j
+    @RequiredArgsConstructor
+    public class HotelServiceImpl implements HotelService {
+
+        private final HotelRepository hotelRepository;
+        private final ModelMapper modelMapper;
+        private final InventoryService inventoryService;
+        private final RoomRepository roomRepository;
+        private final InventoryRepository inventoryRepository;
+
+        @Override
+        public HotelDto createNewHotel(HotelDto hotelDto) {
+            log.info("Creating a new hotel with name: {}", hotelDto.getName());
+            Hotel hotel = modelMapper.map(hotelDto, Hotel.class);
+            hotel.setActive(false); // At first there will be no inventory for this hotel, so it will not be shown as active.
+
+            User user = (User) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+            hotel.setOwner(user); //only admins can access through the controllers.
+            hotel.setId(null);
+            hotel = hotelRepository.save(hotel);
+            log.info("Created a new hotel with ID: {}", hotelDto.getId());
+            return modelMapper.map(hotel, HotelDto.class);
+        }
+
+        @Override
+        public HotelDto getHotelById(Long id) {
+            log.info("Getting the hotel with ID: {}", id);
+            Hotel hotel = hotelRepository
+                    .findById(id)
+                    .orElseThrow(() -> new ResourceNotFoundException("Hotel not found with ID: " + id));
+
+            User user = (User) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+
+            if(!user.equals(hotel.getOwner())) {
+                throw new UnAuthorisedException("This user does not own this hotel with id: "+id);
+            }
+
+            return modelMapper.map(hotel, HotelDto.class);
+        }
+
+        @Override
+        public HotelDto updateHotelById(Long id, HotelDto hotelDto) {
+            log.info("Updating the hotel with ID: {}", id);
+            Hotel hotel = hotelRepository
+                    .findById(id)
+                    .orElseThrow(() -> new ResourceNotFoundException("Hotel not found with ID: " + id));
+
+            User user = (User) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+
+            if(!user.equals(hotel.getOwner())) {
+                throw new UnAuthorisedException("This user does not own this hotel with id: "+id);
+            }
+
+            modelMapper.map(hotelDto, hotel);
+            hotel.setId(id);
+            hotel = hotelRepository.save(hotel);
+            return modelMapper.map(hotel, HotelDto.class);
+        }
+
+        @Override
+        @Transactional //important to put here because we want both the operations
+        //in databases to be completed or none of them.
+        public void deleteHotelById(Long id) {
+            log.info("Deleting the hotel with id {}", id);
+            Hotel hotel = hotelRepository
+                    .findById(id)
+                    .orElseThrow(()-> new ResourceNotFoundException("Hotel not found with id: " + id));
+            //Since the hotel is being deleted, all the rooms present in the inventory associated to this hotel
+            // are to be removed starting from the current localDate.
+
+            User user = (User) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+
+            if(!user.equals(hotel.getOwner())) {
+                throw new UnAuthorisedException("This user does not own this hotel with id: "+id);
+            }
+
+            for (Room room : hotel.getRooms()) {
+                inventoryService.deleteAllInventories(room); //this is giving an error when
+                     //we try to delete the rooms that are not there yet.
+                roomRepository.deleteById(room.getId());
+            }
+
+            hotelRepository.deleteById(id);
+        }
+
+        @Override
+        @Transactional
+        public void activateHotel(Long hotelId) {
+            log.info("Activating the hotel with ID: {}", hotelId);
+            Hotel hotel = hotelRepository
+                    .findById(hotelId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Hotel not found with ID: " + hotelId));
+
+            User user = (User) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+
+            if(!user.equals(hotel.getOwner())) {
+                throw new UnAuthorisedException("This user does not own this hotel with id: "+ hotelId);
+            }
+
+            hotel.setActive(true);
+
+            // assuming that we only activate the hotel once
+            // once the hotel is activated, we fill the inventory.
+            for (Room room : hotel.getRooms()) {
+                inventoryService.initializeRoomForAYear(room);
+            }
+        }
+
+        //This is a public method. Just gives information about the hotel.
+        @Override
+        public HotelInfoDto getHotelInfoById(Long hotelId, HotelInfoRequestDto hotelInfoRequestDto) {
+            Hotel hotel = hotelRepository
+                    .findById(hotelId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Hotel not found with ID: "+hotelId));
+
+            long daysCount = ChronoUnit.DAYS.between(hotelInfoRequestDto.getStartDate(), hotelInfoRequestDto.getEndDate())+1;
+
+            List<RoomPriceDto> roomPriceDtoList = inventoryRepository.findRoomAveragePrice(hotelId,
+                    hotelInfoRequestDto.getStartDate(), hotelInfoRequestDto.getEndDate(),
+                    hotelInfoRequestDto.getRoomsCount(), daysCount);
+
+            List<RoomPriceResponseDto> rooms = roomPriceDtoList.stream()
+                    .map(roomPriceDto -> {
+                        RoomPriceResponseDto roomPriceResponseDto = modelMapper.map(roomPriceDto.getRoom(),
+                                RoomPriceResponseDto.class);
+                        roomPriceResponseDto.setPrice(roomPriceDto.getPrice());
+                        return roomPriceResponseDto;
+                    })
+                    .collect(Collectors.toList());
+
+            return new HotelInfoDto(modelMapper.map(hotel, HotelDto.class), rooms);
+        }
+
+        @Override
+        public List<HotelDto> getAllHotels() {
+
+            User user = getCurrentUser();
+            log.info("Getting all hotels for the admin user with ID: {}", user.getId());
+            List<Hotel> hotels = hotelRepository.findByOwner(user);
+
+            return hotels
+                    .stream()
+                    .map((element) -> modelMapper.map(element, HotelDto.class))
+                    .collect(Collectors.toList());
+        }
+
+
+    }
+
+    //only the hotel owners can make critical state changes to their hotels.
